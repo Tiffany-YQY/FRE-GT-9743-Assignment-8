@@ -140,7 +140,30 @@ class SABRAnalytics:
         alpha = sigma_atm_lognormal * (forward + shift) ** (1.0 - beta)
         for _ in range(max_iter):
             # implement your newton step here to update alpha
-            pass
+            this_res = SABRAnalytics.lognormal_vol_from_alpha(
+                forward, forward, time_to_expiry, alpha, beta, rho, nu, shift, True
+            )
+
+            sigma_model = this_res[SimpleMetrics.IMPLIED_LOG_NORMAL_VOL]
+            diff = sigma_model - sigma_atm_lognormal
+
+            if abs(diff) < tol:
+                break
+
+            dsigma_dalpha = this_res[SabrMetrics.D_LN_SIGMA_D_ALPHA]
+            if abs(dsigma_dalpha) < 1e-14:
+                raise RuntimeError("alpha_from_atm_lognormal_sigma: derivative too small")
+
+            alpha_new = alpha - diff / dsigma_dalpha
+
+            if (not np.isfinite(alpha_new)) or alpha_new <= 0.0:
+                alpha_new = 0.5 * alpha
+
+            if abs(alpha_new - alpha) < tol * max(1.0, abs(alpha)):
+                alpha = alpha_new
+                break
+
+            alpha = alpha_new
 
         else:
             raise RuntimeError("alpha_from_atm_lognormal_sigma: Newton did not converge")
@@ -155,8 +178,16 @@ class SABRAnalytics:
             # using implicit function theorem
             # df/dalpha * dalpha/dln_sigma = 1 =>             dalpha / dln_sigma = 1 / df/dalpha
             # df/dalpha * dalpha/dtheta  + df/dtheta = 0 =>  dalpha / dtheta = - df/dtheta / df/dalpha
+            dsigma_dalpha = this_res[SabrMetrics.D_LN_SIGMA_D_ALPHA]
 
-            return res
+            res[SabrMetrics.D_ALPHA_D_LN_SIGMA_ATM] = 1.0 / dsigma_dalpha
+            res[SabrMetrics.D_ALPHA_D_FORWARD] = (-this_res[SabrMetrics.D_LN_SIGMA_D_FORWARD] / dsigma_dalpha)
+            res[SabrMetrics.D_ALPHA_D_TTE] = (-this_res[SabrMetrics.D_LN_SIGMA_D_TTE] / dsigma_dalpha)
+            res[SabrMetrics.D_ALPHA_D_BETA] = (-this_res[SabrMetrics.D_LN_SIGMA_D_BETA] / dsigma_dalpha)
+            res[SabrMetrics.D_ALPHA_D_NU] = (-this_res[SabrMetrics.D_LN_SIGMA_D_NU] / dsigma_dalpha)
+            res[SabrMetrics.D_ALPHA_D_RHO] = (-this_res[SabrMetrics.D_LN_SIGMA_D_RHO] / dsigma_dalpha)
+        
+        return res
 
     # conversion to alpha from normal atm vol
     @staticmethod
@@ -175,14 +206,27 @@ class SABRAnalytics:
 
         # at atm, from nv vol to ln vol
         # please check the functions in 'EuropeanOptionAnalytics.py'
+        ln_res = EuropeanOptionAnalytics.normal_vol_to_lognormal_vol(
+            forward, forward, time_to_expiry, sigma_atm_normal, calc_risk, shift, tol
+        )
+        sigma_atm_lognormal = ln_res[SimpleMetrics.IMPLIED_LOG_NORMAL_VOL]
 
         # compute implied log normal vol
+        alpha_res = SABRAnalytics.alpha_from_atm_lognormal_sigma(
+            forward, time_to_expiry, sigma_atm_lognormal, beta, rho, nu, shift, calc_risk, max_iter, tol
+        )
 
         # risk aggregation
-        final_res = {}
+        final_res = {SabrMetrics.ALPHA: alpha_res[SabrMetrics.ALPHA]}
 
         if calc_risk:
-            pass
+            dalpha_dln = alpha_res[SabrMetrics.D_ALPHA_D_LN_SIGMA_ATM]
+            final_res[SabrMetrics.D_ALPHA_D_NORMAL_SIGMA_ATM] = (dalpha_dln * ln_res[SimpleMetrics.D_LN_VOL_D_N_VOL])
+            final_res[SabrMetrics.D_ALPHA_D_FORWARD] = (alpha_res[SabrMetrics.D_ALPHA_D_FORWARD] + dalpha_dln * ln_res[SimpleMetrics.D_LN_VOL_D_FORWARD])
+            final_res[SabrMetrics.D_ALPHA_D_TTE] = (alpha_res[SabrMetrics.D_ALPHA_D_TTE] + dalpha_dln * ln_res[SimpleMetrics.D_LN_VOL_D_TTE])
+            final_res[SabrMetrics.D_ALPHA_D_BETA] = alpha_res[SabrMetrics.D_ALPHA_D_BETA]
+            final_res[SabrMetrics.D_ALPHA_D_NU] = alpha_res[SabrMetrics.D_ALPHA_D_NU]
+            final_res[SabrMetrics.D_ALPHA_D_RHO] = alpha_res[SabrMetrics.D_ALPHA_D_RHO]
 
         return final_res
 
@@ -406,17 +450,85 @@ class SABRAnalytics:
         """
         value_and_sensitivities = {}
         ### pv
-
+        alpha_and_sensitivities = SABRAnalytics.alpha_from_atm_normal_sigma(
+            forward, time_to_expiry, normal_sigma_atm, beta, rho, nu, shift, calc_risk
+        )
+        alpha = alpha_and_sensitivities[SabrMetrics.ALPHA]
+        value_and_sensitivities = SABRAnalytics.european_option_alpha(
+            forward, strike, time_to_expiry, opt_type, alpha, beta, rho, nu, shift, calc_risk
+        )
         ### risk
         if calc_risk:
             ## first order risks
-
+            dvdalpha = value_and_sensitivities[SabrMetrics.DALPHA]
+            value_and_sensitivities.pop(SabrMetrics.DALPHA)
+            value_and_sensitivities[SimpleMetrics.DELTA] += (dvdalpha * alpha_and_sensitivities[SabrMetrics.D_ALPHA_D_FORWARD])
+            value_and_sensitivities[SimpleMetrics.THETA] -= (dvdalpha * alpha_and_sensitivities[SabrMetrics.D_ALPHA_D_TTE])
+            value_and_sensitivities[SabrMetrics.DNORMALSIGMA] = (dvdalpha * alpha_and_sensitivities[SabrMetrics.D_ALPHA_D_NORMAL_SIGMA_ATM])
+            
             # sabr beta/rho/nu
+            for key, risk in [
+                (SabrMetrics.DBETA, SabrMetrics.D_ALPHA_D_BETA),
+                (SabrMetrics.DRHO, SabrMetrics.D_ALPHA_D_RHO),
+                (SabrMetrics.DNU, SabrMetrics.D_ALPHA_D_NU),
+            ]:
+                value_and_sensitivities[key] += dvdalpha * alpha_and_sensitivities[risk]
 
             # second order risk (bump reval)
+            v_base = value_and_sensitivities[SimpleMetrics.PV]
 
             # gamma
-            pass
+            res_up = SABRAnalytics.alpha_from_atm_normal_sigma(
+                forward=forward + SABRAnalytics.EPSILON,
+                time_to_expiry=time_to_expiry,
+                sigma_atm_normal=normal_sigma_atm,
+                beta=beta,
+                rho=rho,
+                nu=nu,
+                shift=shift,
+                calc_risk=False,
+            )
+            alpha_up = res_up[SabrMetrics.ALPHA]
+            v_up = SABRAnalytics.european_option_alpha(
+                forward + SABRAnalytics.EPSILON,
+                strike,
+                time_to_expiry,
+                opt_type,
+                alpha_up,
+                beta,
+                rho,
+                nu,
+                shift,
+                False,
+            )[SimpleMetrics.PV]
+
+            res_dn = SABRAnalytics.alpha_from_atm_normal_sigma(
+                forward=forward - SABRAnalytics.EPSILON,
+                time_to_expiry=time_to_expiry,
+                sigma_atm_normal=normal_sigma_atm,
+                beta=beta,
+                rho=rho,
+                nu=nu,
+                shift=shift,
+                calc_risk=False,
+            )
+            alpha_dn = res_dn[SabrMetrics.ALPHA]
+            v_dn = SABRAnalytics.european_option_alpha(
+                forward - SABRAnalytics.EPSILON,
+                strike,
+                time_to_expiry,
+                opt_type,
+                alpha_dn,
+                beta,
+                rho,
+                nu,
+                shift,
+                False,
+            )[SimpleMetrics.PV]
+
+            value_and_sensitivities[SimpleMetrics.GAMMA] = (
+                v_up - 2.0 * v_base + v_dn
+            ) / (SABRAnalytics.EPSILON ** 2)
 
         return value_and_sensitivities
 
@@ -465,20 +577,32 @@ class SABRAnalytics:
 
         risk = {}
         risk[SabrMetrics.DALPHA] = 0.0
-        risk[SabrMetrics.DBETA] = (b - 1) / 12.0 * log_FK**2 + (b - 1) ** 3 / 480 * log_FK**4
         risk[SabrMetrics.DRHO] = 0.0
         risk[SabrMetrics.DNU] = 0.0
-        risk[SabrMetrics.DFORWARD] = (b - 1) ** 2 / 12 * log_FK / F + (
-            b - 1
-        ) ** 4 / 480 / F * log_FK**3
-        risk[SabrMetrics.DSTRIKE] = (
-            -((b - 1) ** 2) / 12 * log_FK / K - (b - 1) ** 4 / 480 / K * log_FK**3
+
+        # w1 = 1 + A * log_FK^2 + B * log_FK^4
+        # where A = (1-b)^2 / 24, B = (1-b)^4 / 1920
+
+        risk[SabrMetrics.DBETA] = (
+            (b - 1.0) / 12.0 * log_FK**2
+            + (b - 1.0) ** 3 / 480.0 * log_FK**4
         )
+
+        risk[SabrMetrics.DFORWARD] = (
+            ((b - 1.0) ** 2 / 12.0) * log_FK / F
+            + ((b - 1.0) ** 4 / 480.0) * log_FK**3 / F
+        )
+
+        risk[SabrMetrics.DSTRIKE] = (
+            -((b - 1.0) ** 2 / 12.0) * log_FK / K
+            - ((b - 1.0) ** 4 / 480.0) * log_FK**3 / K
+        )
+
         risk[SabrMetrics.DSTRIKESTRIKE] = (
-            (b - 1) ** 2 / 12 / K**2
-            + (b - 1) ** 2 / 12 * log_FK / K**2
-            + (b - 1) ** 4 / 160 * log_FK**2 / K**2
-            + (b - 1) ** 4 / 480 * log_FK**3 / K**2
+            ((b - 1.0) ** 2 / 12.0) / K**2
+            + ((b - 1.0) ** 2 / 12.0) * log_FK / K**2
+            + ((b - 1.0) ** 4 / 160.0) * log_FK**2 / K**2
+            + ((b - 1.0) ** 4 / 480.0) * log_FK**3 / K**2
         )
 
         return risk
@@ -582,44 +706,246 @@ class SABRAnalytics:
         """
 
         log_FK = np.log(F / K)
-        fk = (F * K) ** ((1 - b) / 2)
+        fk = (F * K) ** ((1.0 - b) / 2.0)
         greeks: Dict[SabrMetrics, float] = {}
 
         z = n / a * log_FK * fk
+        w1 = 1.0 + ((1.0 - b) ** 2 / 24.0) * log_FK**2 + ((1.0 - b) ** 4 / 1920.0) * log_FK**4
+        w2 = (
+            ((1.0 - b) ** 2 / 24.0) * a**2 / (F * K) ** (1.0 - b)
+            + 0.25 * r * b * n * a / (F * K) ** ((1.0 - b) / 2.0)
+            + (2.0 - 3.0 * r**2) * n**2 / 24.0
+        )
 
         if abs(z) < z_cut:
             # expansion when z is small
             # calculate vol and risk, you can use the helper functions above w2_risk, w1_risk, z_risk, x_risk, C_risk
             # to get the risk for each component and then aggregate them to get the risk for vol
-            sigma = 0.0
+            C0 = 1.0
+            C1 = -r / 2.0
+            C2 = -(r**2) / 4.0 + 1.0 / 6.0
+            C3 = -(1.0 / 4.0 * r**2 - 5.0 / 24.0) * r
+            C4 = -5.0 / 16.0 * r**4 + 1.0 / 3.0 * r**2 - 17.0 / 360.0
+            C5 = -(7.0 / 16.0 * r**4 - 55.0 / 96.0 * r**2 + 37.0 / 240.0) * r
+
+            C = C0 + C1 * z + C2 * z**2 + C3 * z**3 + C4 * z**4 + C5 * z**5
+
+            sigma = a / fk / w1 * C * (1.0 + w2 * T)
 
             if calc_risk:
+                risk_w1 = SABRAnalytics.w1_risk(F, K, T, a, b, r, n)
+                risk_w2 = SABRAnalytics.w2_risk(F, K, T, a, b, r, n)
+                risk_C = SABRAnalytics.C_risk(F, K, T, a, b, r, n)
 
-                pass
+                greeks[SabrMetrics.D_LN_SIGMA_D_ALPHA] = (
+                    sigma / a
+                    + sigma / C * risk_C[SabrMetrics.DALPHA]
+                    + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DALPHA]
+                )
+                greeks[SabrMetrics.D_LN_SIGMA_D_BETA] = (
+                    sigma * 1 / 2 * np.log(F * K)
+                    - sigma / w1 * risk_w1[SabrMetrics.DBETA]
+                    + sigma / C * risk_C[SabrMetrics.DBETA]
+                    + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DBETA]
+                )
+                greeks[SabrMetrics.D_LN_SIGMA_D_RHO] = (
+                    +sigma / C * risk_C[SabrMetrics.DRHO]
+                    + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DRHO]
+                )
+                greeks[SabrMetrics.D_LN_SIGMA_D_NU] = (
+                    sigma / C * risk_C[SabrMetrics.DNU]
+                    + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DNU]
+                )
+                greeks[SabrMetrics.D_LN_SIGMA_D_FORWARD] = (
+                    sigma * (b - 1) / 2 / F
+                    + sigma / C * risk_C[SabrMetrics.DFORWARD]
+                    - sigma / w1 * risk_w1[SabrMetrics.DFORWARD]
+                    + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DFORWARD]
+                )
+                greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE] = (
+                    sigma * (b - 1) / 2 / K
+                    + sigma / C * risk_C[SabrMetrics.DSTRIKE]
+                    - sigma / w1 * risk_w1[SabrMetrics.DSTRIKE]
+                    + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DSTRIKE]
+                )
+                greeks[SabrMetrics.D_LN_SIGMA_D_TTE] = sigma / (1 + w2 * T) * w2
+
+                greeks[SabrMetrics.D_LN_SIGMA_D_STRIKESTRIKE] = (
+                    (b - 1) / 2 / K * greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE]
+                    - (b - 1) / 2 / K**2 * sigma
+                    + 1 / C * greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE] * risk_C[SabrMetrics.DSTRIKE]
+                    - sigma / C**2 * (risk_C[SabrMetrics.DSTRIKE] ** 2)
+                    + sigma / C * (risk_C[SabrMetrics.DSTRIKESTRIKE])
+                    + T
+                    / (1 + w2 * T)
+                    * greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE]
+                    * risk_w2[SabrMetrics.DSTRIKE]
+                    - sigma * T**2 / (1 + w2 * T) ** 2 * (risk_w2[SabrMetrics.DSTRIKE] ** 2)
+                    + sigma * T / (1 + w2 * T) * risk_w2[SabrMetrics.DSTRIKESTRIKE]
+                    - 1
+                    / w1
+                    * greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE]
+                    * risk_w1[SabrMetrics.DSTRIKE]
+                    + sigma / w1**2 * risk_w1[SabrMetrics.DSTRIKE] ** 2
+                    - sigma / w1 * risk_w1[SabrMetrics.DSTRIKESTRIKE]
+                )
 
             return sigma, greeks
 
         # raw SABR
-        sigma = 0.0
+        x = np.log((np.sqrt(1.0 - 2.0 * r * z + z**2) + z - r) / (1.0 - r))
+        sigma = a / fk / w1 * z / x * (1 + w2 * T)
 
         if calc_risk:
-            # calculate risk for z, w1, w2, x
-            pass
+            risk_z = SABRAnalytics.z_risk(F, K, T, a, b, r, n)
+            risk_w1 = SABRAnalytics.w1_risk(F, K, T, a, b, r, n)
+            risk_w2 = SABRAnalytics.w2_risk(F, K, T, a, b, r, n)
+            risk_x = SABRAnalytics.x_risk(F, K, T, a, b, r, n)
+
+            greeks[SabrMetrics.D_LN_SIGMA_D_ALPHA] = (
+                sigma / a
+                + sigma / z * risk_z[SabrMetrics.DALPHA]
+                - sigma / x * risk_x[SabrMetrics.DALPHA]
+                + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DALPHA]
+            )
+            greeks[SabrMetrics.D_LN_SIGMA_D_BETA] = (
+                sigma * 1 / 2 * np.log(F * K)
+                - sigma / w1 * risk_w1[SabrMetrics.DBETA]
+                + sigma / z * risk_z[SabrMetrics.DBETA]
+                - sigma / x * risk_x[SabrMetrics.DBETA]
+                + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DBETA]
+            )
+            greeks[SabrMetrics.D_LN_SIGMA_D_RHO] = (
+                -sigma / x * risk_x[SabrMetrics.DRHO]
+                + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DRHO]
+            )
+            greeks[SabrMetrics.D_LN_SIGMA_D_NU] = (
+                sigma / z * risk_z[SabrMetrics.DNU]
+                - sigma / x * risk_x[SabrMetrics.DNU]
+                + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DNU]
+            )
+            greeks[SabrMetrics.D_LN_SIGMA_D_FORWARD] = (
+                sigma * (b - 1) / 2 / F
+                + sigma / z * risk_z[SabrMetrics.DFORWARD]
+                - sigma / w1 * risk_w1[SabrMetrics.DFORWARD]
+                - sigma / x * risk_x[SabrMetrics.DFORWARD]
+                + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DFORWARD]
+            )
+            greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE] = (
+                sigma * (b - 1) / 2 / K
+                + sigma / z * risk_z[SabrMetrics.DSTRIKE]
+                - sigma / w1 * risk_w1[SabrMetrics.DSTRIKE]
+                - sigma / x * risk_x[SabrMetrics.DSTRIKE]
+                + sigma / (1 + w2 * T) * T * risk_w2[SabrMetrics.DSTRIKE]
+            )
+            greeks[SabrMetrics.D_LN_SIGMA_D_TTE] = sigma / (1 + w2 * T) * w2
+            greeks[SabrMetrics.D_LN_SIGMA_D_STRIKESTRIKE] = (
+                (b - 1) / 2 / K * greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE]
+                - (b - 1) / 2 / K**2 * sigma
+                + 1 / z * greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE] * risk_z[SabrMetrics.DSTRIKE]
+                - sigma / z**2 * (risk_z[SabrMetrics.DSTRIKE] ** 2)
+                + sigma / z * (risk_z[SabrMetrics.DSTRIKESTRIKE])
+                - 1 / x * greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE] * risk_x[SabrMetrics.DSTRIKE]
+                + sigma / x**2 * (risk_x[SabrMetrics.DSTRIKE] ** 2)
+                - sigma / x * (risk_x[SabrMetrics.DSTRIKESTRIKE])
+                + T
+                / (1 + w2 * T)
+                * greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE]
+                * risk_w2[SabrMetrics.DSTRIKE]
+                - sigma * T**2 / (1 + w2 * T) ** 2 * (risk_w2[SabrMetrics.DSTRIKE] ** 2)
+                + sigma * T / (1 + w2 * T) * risk_w2[SabrMetrics.DSTRIKESTRIKE]
+                - 1 / w1 * greeks[SabrMetrics.D_LN_SIGMA_D_STRIKE] * risk_w1[SabrMetrics.DSTRIKE]
+                + sigma / w1**2 * risk_w1[SabrMetrics.DSTRIKE] ** 2
+                - sigma / w1 * risk_w1[SabrMetrics.DSTRIKESTRIKE]
+            )
 
         return sigma, greeks
 
 
  ### optional: if you want to calculate analytical pdf and cdf of the SABR model
 
-    # @staticmethod
-    # def pdf_and_cdf(
-    #     forward: float,
-    #     time_to_expiry: float,
-    #     alpha: float,
-    #     beta: float,
-    #     rho: float,
-    #     nu: float,
-    #     grids: List | np.ndarray,
-    #     shift: Optional[float] = 0,
-    # ):
-    #     pass
+    @staticmethod
+    def pdf_and_cdf(
+        forward: float,
+        time_to_expiry: float,
+        alpha: float,
+        beta: float,
+        rho: float,
+        nu: float,
+        grids: List | np.ndarray,
+        shift: Optional[float] = 0,
+    ):
+        xs = np.asarray(grids, dtype=float)
+
+        pdf_vals = []
+        cdf_vals = []
+
+        for k in xs:
+            h = max(1e-5, 1e-3 * max(abs(k), abs(forward), 1.0))
+            if k - h <= -shift:
+                h = 0.5 * (k + shift)
+                if h <= 0:
+                    h = 1e-6
+
+            c_up = SABRAnalytics.european_option_alpha(
+                forward=forward,
+                strike=k + h,
+                time_to_expiry=time_to_expiry,
+                opt_type=CallOrPut.CALL,
+                alpha=alpha,
+                beta=beta,
+                rho=rho,
+                nu=nu,
+                shift=shift,
+                calc_risk=False,
+            )[SimpleMetrics.PV]
+
+            c_mid = SABRAnalytics.european_option_alpha(
+                forward=forward,
+                strike=k,
+                time_to_expiry=time_to_expiry,
+                opt_type=CallOrPut.CALL,
+                alpha=alpha,
+                beta=beta,
+                rho=rho,
+                nu=nu,
+                shift=shift,
+                calc_risk=False,
+            )[SimpleMetrics.PV]
+
+            c_dn = SABRAnalytics.european_option_alpha(
+                forward=forward,
+                strike=k - h,
+                time_to_expiry=time_to_expiry,
+                opt_type=CallOrPut.CALL,
+                alpha=alpha,
+                beta=beta,
+                rho=rho,
+                nu=nu,
+                shift=shift,
+                calc_risk=False,
+            )[SimpleMetrics.PV]
+
+            c_up = float(c_up)
+            c_mid = float(c_mid)
+            c_dn = float(c_dn)
+
+            first_derivative = (c_up - c_dn) / (2.0 * h)
+            second_derivative = (c_up - 2.0 * c_mid + c_dn) / (h ** 2)
+
+            cdf_val = 1.0 + first_derivative
+            pdf_val = second_derivative
+
+            if not np.isfinite(cdf_val):
+                cdf_val = np.nan
+            if not np.isfinite(pdf_val):
+                pdf_val = np.nan
+
+            cdf_val = min(max(cdf_val, 0.0), 1.0)
+            if np.isfinite(pdf_val):
+                pdf_val = max(pdf_val, 0.0)
+
+            cdf_vals.append(cdf_val)
+            pdf_vals.append(pdf_val)
+
+        return np.asarray(pdf_vals), np.asarray(cdf_vals)
